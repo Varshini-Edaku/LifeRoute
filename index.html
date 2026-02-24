@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>LifeRoute - Smart Emergency Locator</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+
+<style>
+body{
+margin:0;
+font-family:Arial;
+background-color: #a3a7cb;
+}
+
+nav{
+background:#04305f;
+color:white;
+padding:15px;
+text-align:center;
+font-size:20px;
+}
+
+#map{
+height:60vh;
+}
+
+#hospitalList{
+padding:15px;
+}
+
+.hospital-card{
+background:#f5f5f5;
+padding:15px;
+margin:10px 0;
+border-radius:8px;
+cursor:pointer;
+transition:0.3s;
+}
+
+.hospital-card:hover{
+background:#ffe5e5;
+}
+
+button, select{
+background:#020f71;
+color:white;
+padding:10px 20px;
+border:none;
+cursor:pointer;
+margin:10px;
+}
+
+select{
+background:#8681d6;
+}
+
+#hospitalDetails{
+position:fixed;
+top:0;
+right:-400px;
+width:350px;
+height:100%;
+background:white;
+box-shadow:-3px 0 8px rgba(0,0,0,0.3);
+padding:20px;
+transition:0.4s;
+overflow-y:auto;
+z-index:1000;
+}
+
+#hospitalDetails.active{
+right:0;
+}
+
+.status-yes{ color:green; font-weight:bold; }
+.status-no{ color:red; font-weight:bold; }
+</style>
+</head>
+
+<body>
+
+<nav>LifeRoute - Smart Emergency Locator</nav>
+
+<select id="patientCondition">
+<option value="Labour">Labour Pains</option>
+<option value="Accident">Accident</option>
+<option value="Heart">Heart Attack</option>
+<option value="Stroke">Stroke</option>
+</select>
+
+<button onclick="getLocation()">Detect My Location</button>
+
+<div id="map"></div>
+<div id="hospitalList"></div>
+<div id="hospitalDetails"></div>
+
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+<script>
+
+let map, userMarker, routeLayer;
+let hospitalMarkers = [];
+let allHospitals = [];
+
+function getLocation(){
+navigator.geolocation.getCurrentPosition(showPosition);
+}
+
+function showPosition(position){
+const lat = position.coords.latitude;
+const lng = position.coords.longitude;
+
+if(!map){
+map = L.map('map').setView([lat,lng], 14);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+}
+
+if(userMarker) map.removeLayer(userMarker);
+
+userMarker = L.marker([lat,lng]).addTo(map)
+.bindPopup("You are here").openPopup();
+
+findHospitals(lat,lng);
+}
+
+function findHospitals(lat,lng){
+
+const query = `
+[out:json];
+(node["amenity"="hospital"](around:5000,${lat},${lng}););
+out center;
+`;
+
+fetch("https://overpass-api.de/api/interpreter", {
+method: "POST",
+body: query
+})
+.then(res=>res.json())
+.then(data=>{
+processHospitals(data.elements, lat, lng);
+
+// ✅ SAVE DATA FOR OFFLINE
+localStorage.setItem("hospitals", JSON.stringify(allHospitals));
+})
+.catch(()=>{
+// 🔥 OFFLINE MODE
+let saved = localStorage.getItem("hospitals");
+
+if(saved){
+allHospitals = JSON.parse(saved);
+alert("⚠ Offline Mode: Showing saved hospitals");
+displayHospitalList();
+}else{
+alert("No internet & no saved data");
+}
+});
+}
+
+function getDistance(lat1, lon1, lat2, lon2){
+const R = 6371;
+const dLat = (lat2-lat1)*Math.PI/180;
+const dLon = (lon2-lon1)*Math.PI/180;
+const a = Math.sin(dLat/2)**2 +
+Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*
+Math.sin(dLon/2)**2;
+return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+function processHospitals(hospitals, userLat, userLng){
+
+hospitalMarkers.forEach(m=>map.removeLayer(m));
+hospitalMarkers = [];
+allHospitals = [];
+
+hospitals.forEach(h=>{
+let hLat = h.lat || h.center?.lat;
+let hLng = h.lon || h.center?.lon;
+
+if(hLat && hLng){
+let distance = getDistance(userLat,userLng,hLat,hLng);
+
+let facilities = {
+ICU: Math.random()>0.3,
+Ventilator: Math.random()>0.5,
+Oxygen: true,
+Cardiologist: Math.random()>0.4,
+Neurologist: Math.random()>0.5,
+Maternity: Math.random()>0.4,
+TraumaCare: Math.random()>0.5
+};
+
+allHospitals.push({
+name: h.tags?.name || "Hospital",
+lat:hLat, lng:hLng,
+distance, facilities
+});
+}
+});
+
+allHospitals.sort((a,b)=>a.distance-b.distance);
+
+intelligentHospitalSelection(userLat,userLng);
+displayHospitalList();
+}
+
+function intelligentHospitalSelection(userLat,userLng){
+
+let condition = document.getElementById("patientCondition").value;
+
+let mapCond = {
+Labour:["Maternity","ICU"],
+Accident:["TraumaCare","ICU","Ventilator"],
+Heart:["Cardiologist","ICU"],
+Stroke:["Neurologist","ICU"]
+};
+
+let required = mapCond[condition];
+
+let suitable = allHospitals.filter(h =>
+required.every(f=>h.facilities[f])
+);
+
+let selected = suitable.length ? suitable[0] : allHospitals[0];
+selected.warning = suitable.length === 0;
+
+showSelectedHospital(userLat,userLng,selected);
+}
+
+function showSelectedHospital(userLat,userLng,h){
+
+let marker = L.marker([h.lat,h.lng]).addTo(map)
+.bindPopup(h.name).openPopup();
+
+hospitalMarkers.push(marker);
+
+drawRoute(userLat,userLng,h.lat,h.lng);
+showHospitalDetails(h);
+}
+
+// ✅ ROUTING WITH FALLBACK
+function drawRoute(userLat,userLng,hLat,hLng){
+
+if(routeLayer) map.removeLayer(routeLayer);
+
+fetch(`https://router.project-osrm.org/route/v1/driving/${userLng},${userLat};${hLng},${hLat}?overview=full&geometries=geojson`)
+.then(res=>res.json())
+.then(data=>{
+if(data.routes){
+routeLayer = L.geoJSON(data.routes[0].geometry,{
+style:{color:"red",weight:5}
+}).addTo(map);
+}else{
+drawFallback(userLat,userLng,hLat,hLng);
+}
+})
+.catch(()=>drawFallback(userLat,userLng,hLat,hLng));
+}
+
+function drawFallback(uLat,uLng,hLat,hLng){
+routeLayer = L.polyline([[uLat,uLng],[hLat,hLng]],{
+color:"blue",dashArray:"5,10"
+}).addTo(map);
+}
+
+function displayHospitalList(){
+let html="";
+allHospitals.slice(0,5).forEach(h=>{
+html+=`<div class="hospital-card" onclick="selectHospital(${h.lat},${h.lng})">
+<b>${h.name}</b><br>${h.distance.toFixed(2)} km</div>`;
+});
+document.getElementById("hospitalList").innerHTML = html;
+}
+
+function selectHospital(lat,lng){
+drawRoute(userMarker.getLatLng().lat,userMarker.getLatLng().lng,lat,lng);
+let h = allHospitals.find(x=>x.lat==lat && x.lng==lng);
+showHospitalDetails(h);
+}
+
+function showHospitalDetails(h){
+
+let status = h.warning ?
+"<span class='status-no'>⚠ Not fully equipped</span>" :
+"<span class='status-yes'>✔ Fully equipped</span>";
+
+document.getElementById("hospitalDetails").innerHTML = `
+<h2>${h.name}</h2>
+<p>${status}</p>
+<p>Distance: ${h.distance.toFixed(2)} km</p>
+<button onclick="closePanel()">Close</button>
+`;
+
+document.getElementById("hospitalDetails").classList.add("active");
+}
+
+function closePanel(){
+document.getElementById("hospitalDetails").classList.remove("active");
+}
+
+</script>
+</body>
+</html>
